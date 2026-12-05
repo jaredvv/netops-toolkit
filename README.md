@@ -1,34 +1,34 @@
 # netops-toolkit
 
-Offline audits for Cisco IOS / IOS-XE configurations. Point it at config backups (or a Git repo of them) and it finds the **QoS mistakes that quietly degrade voice and video** and checks configs against **declarative compliance rules**. The exit codes are built for CI, so a bad change fails the pipeline before it reaches a device.
+Offline audits for Cisco IOS / IOS-XE configurations. Point it at rendered configs before a push, or at config backups (or a Git repo of them), and it finds the **QoS mistakes that quietly degrade voice and video** and checks configs against **declarative compliance rules**. The exit codes are built for CI, so a bad change fails the pipeline before it reaches a device.
 
 ![ci](https://github.com/jaredvv/netops-toolkit/actions/workflows/ci.yml/badge.svg)
 
 ```console
 $ netops qos-audit examples/configs
-ERROR    branch-rtr2:8     [QOS004] class-map VOICE is realtime traffic but matches DSCP cs3 (expected ef)
-ERROR    branch-rtr2:16    [QOS005] class-map BACKUP matches ef, which is reserved for priority traffic; that traffic misses the priority queue
-ERROR    branch-rtr2:20    [QOS002] policy-map WAN-EDGE class VOICE is realtime traffic but has no priority queue
-ERROR    branch-rtr2:23    [QOS003] policy-map WAN-EDGE class VIDEO gives the priority queue 50% (limit 33%); it can starve every other class
-ERROR    branch-rtr2:26    [QOS001] policy-map WAN-EDGE references undefined class-map GUEST
-ERROR    branch-rtr2:27    [QOS005] policy-map WAN-EDGE class GUEST marks traffic ef; non-real-time traffic marked EF competes with voice downstream
-ERROR    branch-rtr2:33    [QOS006] interface GigabitEthernet0/0/0 (WAN uplink to ISP-B) is an uplink with no output service-policy, so nothing is prioritized when it congests
-ERROR    branch-rtr2:40    [QOS007] interface GigabitEthernet0/0/2 applies undefined policy-map WAN-EGDE
-WARNING  branch-rtr2:23    [QOS009] policy-map WAN-EDGE class VIDEO uses the priority queue but is not a real-time class; it adds latency and jitter to voice
-INFO     branch-rtr2:14    [QOS008] class-map SCAVENGER is defined but not used by any policy-map
+ERROR    branch-rtr2:11    [QOS004] class-map VOICE is realtime traffic but matches DSCP cs3 (expected ef)
+ERROR    branch-rtr2:19    [QOS005] class-map BACKUP matches ef, which is reserved for priority traffic; that traffic misses the priority queue
+ERROR    branch-rtr2:23    [QOS002] policy-map WAN-EDGE class VOICE is realtime traffic but has no priority queue
+ERROR    branch-rtr2:26    [QOS003] policy-map WAN-EDGE class VIDEO gives the priority queue 50% (limit 33%); it can starve every other class
+ERROR    branch-rtr2:29    [QOS001] policy-map WAN-EDGE references undefined class-map GUEST
+ERROR    branch-rtr2:30    [QOS005] policy-map WAN-EDGE class GUEST marks traffic ef; non-real-time traffic marked EF competes with voice downstream
+ERROR    branch-rtr2:36    [QOS006] interface GigabitEthernet0/0/0 (WAN uplink to ISP-B) is an uplink with no output service-policy, so nothing is prioritized when it congests
+ERROR    branch-rtr2:43    [QOS007] interface GigabitEthernet0/0/2 applies undefined policy-map WAN-EGDE
+WARNING  branch-rtr2:26    [QOS009] policy-map WAN-EDGE class VIDEO uses the priority queue but is not a real-time class; it adds latency and jitter to voice
+INFO     branch-rtr2:17    [QOS008] class-map SCAVENGER is defined but not used by any policy-map
 
 2 device(s) checked: 8 error(s), 1 warning(s), 1 info
 ```
 
 ## Why a QoS audit
 
-Bad call quality is rarely caused by a missing QoS policy. It comes from small inconsistencies that build up across many devices: a voice class that matches CS3 instead of EF, a backup job marked EF that competes with voice in the priority queue, a priority queue with no ceiling, a typo in a `service-policy` name that IOS accepts without complaint, a new WAN circuit nobody applied the policy to. Each looks fine on its own. This tool checks them all together, on every device, the same way every time.
+Bad call quality is rarely caused by a missing QoS policy. It comes from small inconsistencies that build up across many devices: a voice class that matches CS3 instead of EF, a backup job marked EF that competes with voice in the priority queue, a priority queue with no ceiling, a template typo in a `service-policy` name that the device rejects only at push time, leaving the change half-applied, a new WAN circuit nobody applied the policy to. Each looks fine on its own. This tool checks them all together, on every device, the same way every time.
 
 | Check | Finds |
 |---|---|
 | QOS001 | policy-map references a class-map that doesn't exist |
 | QOS002 | real-time class without a priority queue |
-| QOS003 | priority queue over the cap (default 33%), or unbounded (no percent/rate/police) |
+| QOS003 | priority queue over the cap (default 33%), per class or in total across priority classes, or unbounded (no percent/rate/police) |
 | QOS004 | real-time/video/signaling class-map matching the wrong DSCP |
 | QOS005 | non-real-time traffic **matching or marked** EF |
 | QOS006 | uplink (by description) with no output service-policy |

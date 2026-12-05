@@ -73,5 +73,28 @@ def test_custom_policy_changes_class_names_and_uplink_regex():
     assert "Gi1" in next(f.message for f in findings if f.check == "QOS006")
 
 
+def test_priority_cap_applies_to_the_total_not_each_class():
+    base = """class-map match-any VOICE
+ match dscp ef
+class-map match-any VOICE-2
+ match dscp ef
+policy-map P
+ class VOICE
+  priority percent {a}
+ class VOICE-2
+  priority percent {b}
+"""
+    policy = QosPolicy.from_dict(
+        {
+            "classes": {
+                "realtime": {"names": ["VOICE", "VOICE-2"], "dscp": [46], "priority": True, "max_priority_percent": 33}
+            }
+        }
+    )
+    (finding,) = audit(parse(base.format(a=20, b=20)), policy)
+    assert finding.check == "QOS003" and "40% in total" in finding.message
+    assert audit(parse(base.format(a=20, b=13)), policy) == []  # 33% exactly is allowed
+
+
 def test_default_policy_caps_priority_at_33_percent():
     assert DEFAULT_POLICY.priority_cap == 33

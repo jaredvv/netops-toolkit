@@ -193,6 +193,25 @@ def audit(config: Config, policy: QosPolicy = DEFAULT_POLICY) -> list[Finding]:
                             mark,
                         )
 
+        # The cap is on the priority queue as a whole: two classes at 30% each pass the
+        # per-class check but together give 60% of the link to strict priority.
+        llq = []
+        for cls in pm.find(r"class\s"):
+            prio = cls.child(r"priority(\s|$)")
+            pct = re.search(r"percent\s+(\d+)", prio.text) if prio else None
+            if pct:
+                llq.append((cls.text.split(None, 1)[1], int(pct.group(1))))
+        total = sum(p for _, p in llq)
+        if len(llq) > 1 and policy.priority_cap and total > policy.priority_cap:
+            add(
+                "QOS003",
+                Severity.ERROR,
+                f"policy-map {pname} gives its priority classes {total}% in total "
+                f"({', '.join(f'{n} {p}%' for n, p in llq)}; limit {policy.priority_cap}%); "
+                "together they can starve every other class",
+                pm,
+            )
+
     for name, cm in class_maps.items():
         if name not in used_classes:
             add("QOS008", Severity.INFO, f"class-map {name} is defined but not used by any policy-map", cm)
