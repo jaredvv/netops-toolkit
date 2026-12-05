@@ -1,0 +1,34 @@
+rules:
+  - id: SEC001
+    description: SSH version 2 only
+    require: ['^ip ssh version 2$']
+
+  - id: SEC002
+    description: VTY lines accept SSH only
+    section: '^line vty'
+    require: ['^transport input ssh$']
+    forbid: ['^transport input .*telnet']
+
+  - id: SEC003
+    description: No reversible or plaintext passwords
+    forbid: ['^enable password ', '^username \S+ .*password ']
+
+  - id: SEC004
+    description: Local account uses a strong secret
+    require: ['^username \S+ .*secret 9 ']
+
+  - id: MGMT001
+    description: At least two NTP servers
+    require: ['^ntp server ']
+    min_count: 2
+    severity: warning
+
+  - id: MGMT002
+    description: Remote syslog configured
+    require: ['^logging host ']
+    severity: warning
+
+  - id: MGMT003
+    description: SNMPv3 with privacy
+    require: ['^snmp-server group \S+ v3 priv']
+    forbid: ['^snmp-server community ']

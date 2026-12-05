@@ -1,0 +1,77 @@
+from pathlib import Path
+
+import pytest
+
+from netops.ios import load, parse
+from netops.qos import DEFAULT_POLICY, QosPolicy, audit, dscp_name
+
+EXAMPLES = Path(__file__).parent.parent / "examples" / "configs"
+
+
+def checks(findings):
+    return sorted(f.check for f in findings)
+
+
+def test_clean_config_has_no_findings():
+    assert audit(load(EXAMPLES / "branch-rtr1.cfg")) == []
+
+
+def test_drifted_config_reports_every_problem():
+    findings = audit(load(EXAMPLES / "branch-rtr2.cfg"))
+    assert checks(findings) == [
+        "QOS001",  # GUEST class-map missing
+        "QOS002",  # VOICE not in priority queue
+        "QOS003",  # VIDEO priority 50% > 33%
+        "QOS004",  # VOICE matches cs3
+        "QOS005",  # BACKUP matches 46 (EF)
+        "QOS005",  # GUEST marks EF
+        "QOS006",  # ISP-B uplink without policy
+        "QOS007",  # typo WAN-EGDE
+        "QOS008",  # SCAVENGER unused
+        "QOS009",  # VIDEO in priority queue
+    ]
+
+
+@pytest.mark.parametrize("token,name", [("46", "ef"), ("EF", "ef"), ("34", "af41"), ("cs3", "cs3"), ("0", "default")])
+def test_dscp_numbers_and_names_normalize(token, name):
+    assert dscp_name(token) == name
+
+
+def test_unbounded_priority_is_a_warning_but_police_bounds_it():
+    base = """\
+class-map match-any VOICE
+ match dscp ef
+policy-map P
+ class VOICE
+  priority level 1
+{extra}"""
+    (finding,) = audit(parse(base.format(extra="")))
+    assert finding.check == "QOS003" and str(finding.severity) == "warning"
+    assert audit(parse(base.format(extra="  police cir percent 20\n"))) == []
+
+
+def test_shutdown_uplink_is_not_flagged():
+    cfg = parse("interface Gi1\n description WAN uplink\n shutdown\n")
+    assert audit(cfg) == []
+
+
+def test_custom_policy_changes_class_names_and_uplink_regex():
+    policy = QosPolicy.from_dict(
+        {
+            "classes": {"realtime": {"names": ["RT"], "dscp": [46], "priority": True, "max_priority_percent": 25}},
+            "uplink_description": "(?i)mpls",
+        }
+    )
+    cfg = parse(
+        "class-map RT\n match dscp ef\n"
+        "policy-map P\n class RT\n  priority percent 30\n"
+        "interface Gi1\n description MPLS circuit\n"
+        "interface Gi2\n description WAN uplink\n"
+    )
+    findings = audit(cfg, policy)
+    assert checks(findings) == ["QOS003", "QOS006"]
+    assert "Gi1" in next(f.message for f in findings if f.check == "QOS006")
+
+
+def test_default_policy_caps_priority_at_33_percent():
+    assert DEFAULT_POLICY.priority_cap == 33

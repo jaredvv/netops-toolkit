@@ -1,0 +1,21 @@
+# The QoS model the audit enforces. These are the built-in defaults, written
+# out so you can adapt class names and markings to your own standard.
+classes:
+  realtime:
+    names: [VOICE, REALTIME]
+    dscp: [ef]
+    priority: true            # must sit in the low-latency (priority) queue
+    max_priority_percent: 33  # cap so voice can never starve everything else
+  video:
+    names: [VIDEO, INTERACTIVE-VIDEO]
+    dscp: [af41, af42, af43, cs4]
+  signaling:
+    names: [SIGNALING, CALL-SIGNALING]
+    dscp: [cs3]
+
+# Only priority classes may match or mark these.
+protected_dscp: [ef]
+
+# Interfaces whose description matches this regex must apply an output policy.
+uplink_description: '(?i)\b(uplink|wan|isp)\b'
+uplink_direction: output

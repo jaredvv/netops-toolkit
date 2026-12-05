@@ -1,0 +1,25 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: pip install -e ".[dev]"
+      - run: ruff check . && ruff format --check .
+      - run: pytest -q
+      - name: Clean example passes, drifted example fails
+        run: |
+          netops qos-audit examples/configs/branch-rtr1.cfg
+          netops compliance --rules examples/compliance.yml examples/configs/branch-rtr1.cfg
+          ! netops qos-audit examples/configs/branch-rtr2.cfg
