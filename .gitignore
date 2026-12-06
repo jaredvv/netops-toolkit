@@ -6,3 +6,6 @@ dist/
 build/
 .pytest_cache/
 .ruff_cache/
+# running-config backups can contain secrets
+backups/
+nornir.log

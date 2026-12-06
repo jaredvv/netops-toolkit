@@ -1,0 +1,24 @@
+# Mock lab: two branch routers backed by NAPALM's mock driver, so every device
+# command runs (in CI too) without a real device. Each host reads recorded getter
+# output from mock/<host>/ (relative paths resolve against this directory).
+# For real routers, set platform to ios (or eos, junos, nxos_ssh, iosxr) in
+# groups.yaml, point hostname at the management address and drop the extras.
+branch-rtr1:
+  hostname: 192.0.2.101
+  groups: [branch]
+  data:
+    site: site-a
+  connection_options:
+    napalm:
+      extras:
+        optional_args: {path: mock/branch-rtr1}
+
+branch-rtr2:
+  hostname: 192.0.2.102
+  groups: [branch]
+  data:
+    site: site-b
+  connection_options:
+    napalm:
+      extras:
+        optional_args: {path: mock/branch-rtr2}

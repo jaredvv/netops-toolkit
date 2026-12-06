@@ -1,6 +1,6 @@
 # netops-toolkit
 
-Offline audits for Cisco IOS / IOS-XE configurations. Point it at rendered configs before a push, or at config backups (or a Git repo of them), and it finds the **QoS mistakes that quietly degrade voice and video** and checks configs against **declarative compliance rules**. The exit codes are built for CI, so a bad change fails the pipeline before it reaches a device.
+Audits and multi-device automation for Cisco IOS / IOS-XE networks. Point it at rendered configs before a push, at config backups, or **straight at the devices through Nornir + NAPALM**, and it finds the **QoS mistakes that quietly degrade voice and video** and checks configs against **declarative compliance rules**. It also pulls facts, interface and BGP state from every device in parallel, backs up running configs and diffs them for drift, and pushes config changes **dry-run first**. The exit codes are built for CI, so a bad change fails the pipeline before it reaches a device.
 
 ![ci](https://github.com/jaredvv/netops-toolkit/actions/workflows/ci.yml/badge.svg)
 
@@ -64,6 +64,90 @@ Rules are YAML: `require` and `forbid` regexes, optionally scoped to sections an
 
 Bad regexes, rules with nothing to check and duplicate IDs are rejected when the file loads, not partway through a run. See [`examples/compliance.yml`](examples/compliance.yml) for a hardening baseline.
 
+## Live devices (Nornir + NAPALM)
+
+`pip install 'netops-toolkit[device]'` adds [Nornir](https://github.com/nornir-automation/nornir) for inventory and parallel execution and [NAPALM](https://github.com/napalm-automation/napalm) for vendor-neutral getters and candidate configs. The offline audits don't need either.
+
+Every command below takes a Nornir inventory directory (`hosts.yaml`, plus optional `groups.yaml` and `defaults.yaml`) and narrows it with `--hosts r1,r2` or `--group branch`. [`examples/lab`](examples/lab) is a two-router lab on **NAPALM's mock driver**: each host replays recorded getter output from `examples/lab/mock/<host>/`, so the output below is real output of this code, and CI runs the same commands, but no device was involved. For real routers, set `platform: ios` (or `eos`, `junos`, `nxos_ssh`, `iosxr`) and real management addresses in the inventory and drop the mock `extras`. Credentials come only from `NETOPS_USERNAME` / `NETOPS_PASSWORD` in the environment, never from the inventory files.
+
+```console
+$ netops facts -i examples/lab
+HOST         VENDOR  MODEL        OS                                        SERIAL   UPTIME
+branch-rtr1  Cisco   C8200-1N-4T  Cisco IOS XE Software, Version 17.09.04a  LAB0001  14d0h
+branch-rtr2  Cisco   C8200-1N-4T  Cisco IOS XE Software, Version 17.09.04a  LAB0002  3d0h
+
+$ netops bgp -i examples/lab
+HOST         VRF     NEIGHBOR      REMOTE-AS  STATE  UPTIME  ACCEPTED/RECEIVED  DESCRIPTION
+branch-rtr1  global  198.51.100.1  64500      up     13d23h  ipv4 812/812       ISP-A
+branch-rtr2  global  203.0.113.1   64501      up     2d23h   ipv4 815/815       ISP-B
+branch-rtr2  global  100.64.0.1    64502      down   -       ipv4 0/0           LTE-backup
+
+1 enabled BGP neighbor(s) not established: branch-rtr2 100.64.0.1
+```
+
+`bgp` exits `1` when an enabled neighbor is not established, so it works as a post-change check. `interfaces` shows admin and oper state per port.
+
+### Audit running configs
+
+`qos-audit` and `compliance` take `-i` as well as (or instead of) config files: they fetch each running config with NAPALM `get_config` and run the same checks. The tests assert that the live audit of the lab gives exactly the same findings as the offline audit of [`examples/configs`](examples/configs).
+
+```console
+$ netops compliance --rules examples/compliance.yml -i examples/lab --hosts branch-rtr2
+ERROR    branch-rtr2       [SEC001] SSH version 2 only: missing /^ip ssh version 2$/
+ERROR    branch-rtr2       [SEC004] Local account uses a strong secret: missing /^username \S+ .*secret 9 /
+ERROR    branch-rtr2       [MGMT003] SNMPv3 with privacy: missing /^snmp-server group \S+ v3 priv/
+ERROR    branch-rtr2:7     [SEC003] No reversible or plaintext passwords: found 'enable password cisco123'
+ERROR    branch-rtr2:8     [SEC003] No reversible or plaintext passwords: found 'username netadmin privilege 15 password 0 hunter2'
+ERROR    branch-rtr2:62    [SEC002] VTY lines accept SSH only: line vty 0 4: missing /^transport input ssh$/
+ERROR    branch-rtr2:64    [SEC002] VTY lines accept SSH only: line vty 0 4: found 'transport input telnet ssh'
+WARNING  branch-rtr2       [MGMT001] At least two NTP servers: missing /^ntp server / (found 1, need 2)
+WARNING  branch-rtr2       [MGMT002] Remote syslog configured: missing /^logging host /
+
+1 device(s) checked: 7 error(s), 2 warning(s), 0 info
+```
+
+A device that can't be reached is reported as `FAILED` and fails the run: an audit that skipped a device is not a pass.
+
+### Push changes, dry run first
+
+`push` merges a config snippet into every selected device's candidate config (NAPALM `load_merge_candidate`), prints the diff from `compare_config`, and **discards it**. Nothing is committed unless you add `--commit`, and even then only on devices where the diff is non-empty. Here [`mgmt-baseline.cfg`](examples/changes/mgmt-baseline.cfg) fixes the MGMT001/MGMT002 warnings above; branch-rtr1 already has both lines:
+
+```console
+$ netops push -i examples/lab examples/changes/mgmt-baseline.cfg
+--- branch-rtr1: no changes
+--- branch-rtr2: would change (2 line(s))
++ntp server 192.0.2.11
++logging host 192.0.2.20
+
+DRY RUN: candidates discarded, nothing committed. Re-run with --commit to apply.
+```
+
+In the lab the diffs are recorded fixtures (the mock driver returns whatever `compare_config` was recorded); the tests check the workflow: discard on every host in a dry run, commit only on the host with a diff. On real IOS-XE, NAPALM's merge needs SCP enabled on the device (`ip scp server enable`) to stage the candidate; see the [NAPALM IOS notes](https://napalm.readthedocs.io/en/latest/support/ios.html).
+
+### Back up and detect drift
+
+`backup` saves each running config to `--out` (default `backups/`) and shows a unified diff against the previous backup. `--check` compares without writing and exits `1` if any device changed since its last backup, which makes a scheduled drift check. `--sanitize` asks NAPALM to strip secrets from the saved configs; without it, backups contain password hashes, so keep them out of public repos (`backups/` is in `.gitignore`).
+
+```console
+$ netops backup -i examples/lab --out backups --check
+changed   branch-rtr1      backups/branch-rtr1.cfg
+unchanged branch-rtr2      backups/branch-rtr2.cfg
+
+--- backups/branch-rtr1.cfg (saved)
++++ branch-rtr1 (running)
+@@ -7,7 +7,7 @@
+ ip ssh version 2
+ ntp server 192.0.2.10
+ ntp server 192.0.2.11
+-logging host 192.0.2.21
++logging host 192.0.2.20
+ snmp-server group NETOPS v3 priv
+ !
+ class-map match-any VOICE
+```
+
+(Produced by taking a backup, then editing the saved `branch-rtr1.cfg` to simulate an out-of-band change.)
+
 ## Use it
 
 ```bash
@@ -71,6 +155,13 @@ pip install git+https://github.com/jaredvv/netops-toolkit
 netops qos-audit configs/
 netops qos-audit --policy my-qos.yml --fail-on warning configs/
 netops compliance --rules baseline.yml configs/ --format json > report.json
+
+pip install 'netops-toolkit[device] @ git+https://github.com/jaredvv/netops-toolkit'
+export NETOPS_USERNAME=automation; read -rs NETOPS_PASSWORD; export NETOPS_PASSWORD
+netops facts -i inventory/ --group branch
+netops qos-audit -i inventory/
+netops push -i inventory/ change.cfg            # review the diff
+netops push -i inventory/ change.cfg --commit   # then apply it
 ```
 
 Exit code `1` if any finding is at or above `--fail-on` (default `error`). To gate config changes in a repo of device configs:
@@ -86,11 +177,11 @@ Exit code `1` if any finding is at or above `--fail-on` (default `error`). To ga
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
-pip install -e ".[dev]"
+pip install -e ".[dev,device]"
 pytest && ruff check .
 ```
 
-The code is a small indentation-aware IOS parser ([`ios.py`](src/netops/ios.py)) that every check builds on, with line numbers kept so each finding points at the exact line. The only runtime dependency is PyYAML.
+The audits are a small indentation-aware IOS parser ([`ios.py`](src/netops/ios.py)) that every check builds on, with line numbers kept so each finding points at the exact line; their only runtime dependency is PyYAML. The device layer ([`device.py`](src/netops/device.py)) is Nornir's threaded runner over NAPALM tasks. Its tests ([`test_device.py`](tests/test_device.py)) run against NAPALM's mock driver and the recorded lab, so CI needs no devices. What that covers and what it doesn't: the tests verify inventory loading, getter parsing, failure handling and the dry-run/commit logic; they do not prove behavior against a real IOS-XE device, where NAPALM's driver does the work.
 
 ## License
 

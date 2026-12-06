@@ -5,14 +5,15 @@ build-backend = "hatchling.build"
 [project]
 name = "netops-toolkit"
 version = "0.1.0"
-description = "Offline QoS and compliance audits for Cisco IOS/IOS-XE configurations"
+description = "QoS and compliance audits for Cisco IOS/IOS-XE configs, plus Nornir + NAPALM multi-device automation"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
 dependencies = ["PyYAML>=6"]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "ruff>=0.6"]
+device = ["nornir>=3.4,<4", "nornir-napalm>=0.5", "napalm>=5"]
+dev = ["pytest>=8.2", "ruff>=0.6"]
 
 [project.scripts]
 netops = "netops.cli:main"

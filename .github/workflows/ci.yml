@@ -18,7 +18,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - run: pip install -e ".[dev]"
+      - run: pip install -e ".[dev,device]"
       - run: ruff check . && ruff format --check .
       - run: pytest -q
       - name: Clean example passes, drifted example fails
@@ -26,3 +26,11 @@ jobs:
           netops qos-audit examples/configs/branch-rtr1.cfg
           netops compliance --rules examples/compliance.yml examples/configs/branch-rtr1.cfg
           ! netops qos-audit examples/configs/branch-rtr2.cfg
+      - name: Device commands against the NAPALM mock-driver lab
+        run: |
+          netops facts -i examples/lab
+          netops qos-audit -i examples/lab --hosts branch-rtr1
+          netops push -i examples/lab examples/changes/mgmt-baseline.cfg
+          netops backup -i examples/lab --out "$RUNNER_TEMP/backups"
+          netops backup -i examples/lab --out "$RUNNER_TEMP/backups" --check
+          ! netops bgp -i examples/lab

@@ -1,0 +1,4 @@
+branch:
+  platform: mock  # ios for Cisco IOS / IOS-XE
+  data:
+    role: branch-edge
