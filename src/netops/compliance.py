@@ -6,13 +6,19 @@ A rule is YAML:
       description: VTY lines accept SSH only
       severity: error            # error | warning | info  (default error)
       section: '^line vty'       # optional: check inside each matching top-level section
+      if_present: false          # optional: true = no finding when no such section exists
       when: ['^transport input'] # optional: only sections containing all of these
       require: ['^transport input ssh$']
       min_count: 1               # optional: each `require` must match this many lines
       forbid: ['telnet']
 
 Without `section`, `require` is checked against top-level lines and `forbid`
-against every line in the config.
+against every line in the config. With `section`, a config that has no matching
+section fails each `require` rule (the thing to check isn't there), unless the
+rule sets `if_present: true` or has a `when` filter (which already means "only
+where such sections exist"). Forbid-only rules pass when the section is absent.
+
+Config lines quoted in findings have passwords, secrets and keys masked.
 """
 
 from __future__ import annotations
@@ -21,7 +27,7 @@ import re
 from dataclasses import dataclass, field
 
 from .findings import Finding, Severity
-from .ios import Config, Section
+from .ios import Config, Section, mask_secrets
 
 
 @dataclass(frozen=True)
@@ -34,33 +40,55 @@ class Rule:
     require: tuple[str, ...] = ()
     forbid: tuple[str, ...] = ()
     min_count: int = 1
+    if_present: bool = False
     compiled: dict = field(default_factory=dict, compare=False, repr=False)
 
     @staticmethod
     def from_dict(d: dict) -> Rule:
+        if not isinstance(d, dict) or not d.get("id"):
+            raise ValueError(f"each rule must be a mapping with an `id`, got {d!r}")
+        rid = d["id"]
         if not d.get("require") and not d.get("forbid"):
-            raise ValueError(f"rule {d.get('id')} needs `require` or `forbid`")
+            raise ValueError(f"rule {rid} needs `require` or `forbid`")
+        for key in ("when", "require", "forbid"):
+            if not isinstance(d.get(key, []), list):
+                raise ValueError(f"rule {rid}: `{key}` must be a list of regexes")
+        severity = str(d.get("severity", "error")).upper()
+        if severity not in Severity.__members__:
+            raise ValueError(f"rule {rid}: unknown severity {d['severity']!r} (error, warning or info)")
+        try:
+            min_count = int(d.get("min_count", 1))
+        except (TypeError, ValueError):
+            raise ValueError(f"rule {rid}: `min_count` must be an integer") from None
         rule = Rule(
-            id=d["id"],
-            description=d.get("description", d["id"]),
-            severity=Severity[d.get("severity", "error").upper()],
+            id=str(rid),
+            description=str(d.get("description", rid)),
+            severity=Severity[severity],
             section=d.get("section"),
-            when=tuple(d.get("when", ())),
-            require=tuple(d.get("require", ())),
-            forbid=tuple(d.get("forbid", ())),
-            min_count=int(d.get("min_count", 1)),
+            when=tuple(map(str, d.get("when", ()))),
+            require=tuple(map(str, d.get("require", ()))),
+            forbid=tuple(map(str, d.get("forbid", ()))),
+            min_count=min_count,
+            if_present=bool(d.get("if_present", False)),
         )
         for p in (rule.section, *rule.when, *rule.require, *rule.forbid):
             if p:
-                rule.compiled[p] = re.compile(p)  # fail fast on bad regex
+                try:
+                    rule.compiled[p] = re.compile(p)  # fail fast on bad regex
+                except re.error as err:
+                    raise ValueError(f"rule {rid}: bad regex /{p}/: {err}") from None
         return rule
 
     def rx(self, pattern: str) -> re.Pattern:
         return self.compiled[pattern]
 
 
-def load_rules(data: dict | list) -> list[Rule]:
-    rules = [Rule.from_dict(r) for r in (data["rules"] if isinstance(data, dict) else data)]
+def load_rules(data: dict | list | None) -> list[Rule]:
+    """Rules from parsed YAML: a list of rules, or a mapping with a `rules` list."""
+    items = data.get("rules") if isinstance(data, dict) else data
+    if not isinstance(items, list) or not items:
+        raise ValueError("expected a list of rules (or a mapping with a `rules:` list)")
+    rules = [Rule.from_dict(r) for r in items]
     ids = [r.id for r in rules]
     if len(ids) != len(set(ids)):
         raise ValueError("duplicate rule ids")
@@ -87,7 +115,8 @@ def _check_scope(
     for pat in rule.forbid:
         for s in forbidden_in:
             if rule.rx(pat).search(s.text):
-                out.append(Finding(dev, rule.id, rule.severity, f"{rule.description}: {where}found '{s.text}'", s.line))
+                text = mask_secrets(s.text)
+                out.append(Finding(dev, rule.id, rule.severity, f"{rule.description}: {where}found '{text}'", s.line))
     return out
 
 
@@ -98,8 +127,12 @@ def check(config: Config, rules: list[Rule]) -> list[Finding]:
         if rule.section is None:
             findings += _check_scope(rule, dev, config.root.children, list(config.lines()), "", None)
             continue
-        for sec in config.root.find(rule.section):
+        sections = list(config.root.find(rule.section))
+        if not sections and rule.require and not rule.when and not rule.if_present:
+            msg = f"{rule.description}: section /{rule.section}/ not found"
+            findings.append(Finding(dev, rule.id, rule.severity, msg))
+        for sec in sections:
             lines = list(sec.walk())
             if all(any(rule.rx(w).search(s.text) for s in lines) for w in rule.when):
-                findings += _check_scope(rule, dev, lines, lines, f"{sec.text}: ", sec)
+                findings += _check_scope(rule, dev, lines, lines, f"{mask_secrets(sec.text)}: ", sec)
     return findings

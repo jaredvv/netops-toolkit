@@ -8,4 +8,3 @@ build/
 .ruff_cache/
 # running-config backups can contain secrets
 backups/
-nornir.log

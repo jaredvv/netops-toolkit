@@ -11,6 +11,8 @@ Live devices (Nornir + NAPALM, `pip install 'netops-toolkit[device]'`):
     netops backup -i inventory/ --out backups/   # save + diff running configs
     netops push -i inventory/ change.cfg         # dry run: show the diff, commit nothing
     netops push -i inventory/ change.cfg --commit
+
+Exit codes: 0 clean, 1 findings / drift / BGP down / a device failed, 2 usage or input error.
 """
 
 from __future__ import annotations
@@ -22,9 +24,9 @@ from pathlib import Path
 
 import yaml
 
-from . import __version__, compliance, qos
+from . import UsageError, __version__, compliance, qos
 from .findings import Finding, Severity, render_json, render_text
-from .ios import Config, load, parse
+from .ios import Config, load, mask_secrets, parse
 
 CONFIG_SUFFIXES = {".cfg", ".conf", ".txt", ".ios"}
 
@@ -37,9 +39,9 @@ def collect(paths: list[str]) -> list[Config]:
         elif p.exists():
             files.append(p)
         else:
-            raise SystemExit(f"netops: no such file or directory: {p}")
+            raise UsageError(f"netops: no such file or directory: {p}")
     if not files:
-        raise SystemExit("netops: no config files found")
+        raise UsageError("netops: no config files found")
     return [load(f) for f in files]
 
 
@@ -52,12 +54,27 @@ def report_failures(failed: dict[str, str]) -> int:
 def selected(args: argparse.Namespace):
     from . import device
 
-    hosts = [h for h in args.hosts.split(",") if h] if args.hosts else None
-    return device.connect(args.inventory, hosts=hosts, group=args.group, workers=args.workers)
+    # An explicit but empty --hosts / --group (e.g. --hosts "$UNSET_VAR") is an error, not "all hosts".
+    hosts = [h.strip() for h in args.hosts.split(",") if h.strip()] if args.hosts is not None else None
+    group = args.group.strip() if args.group is not None else None
+    return device.connect(args.inventory, hosts=hosts, group=group, workers=args.workers)
+
+
+def read_yaml(path: Path, what: str):
+    try:
+        return yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as err:
+        raise UsageError(f"netops: cannot read {what} {path}: {err}") from None
 
 
 def run_device(args: argparse.Namespace) -> int:
     from . import device
+
+    if args.command == "push":
+        try:
+            change = args.change.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as err:
+            raise UsageError(f"netops: cannot read change file {args.change}: {err}") from None
 
     nr = selected(args)
     if args.command in GETTERS:
@@ -86,19 +103,19 @@ def run_device(args: argparse.Namespace) -> int:
         for b in results:
             print(f"{b.status:9} {b.host:<16} {b.path.as_posix()}")
         for b in results:
-            if b.diff:
-                print(f"\n{b.diff}", end="")
+            if b.diff:  # the saved files keep secrets unless --sanitize; what we print never does
+                print(f"\n{mask_secrets(b.diff)}", end="")
         drift = [b for b in results if b.status != "unchanged"]
         return max(report_failures(failed), 1 if args.check and drift else 0)
 
     # push
-    diffs, failed = device.push(nr, args.change.read_text(encoding="utf-8"), commit=args.commit)
+    diffs, failed = device.push(nr, change, commit=args.commit)
     for host, diff in diffs.items():
         if not diff:
             print(f"--- {host}: no changes")
         else:
             verb = "committed" if args.commit else "would change"
-            print(f"--- {host}: {verb} ({len(diff.splitlines())} line(s))\n{diff.rstrip()}")
+            print(f"--- {host}: {verb} ({len(diff.splitlines())} line(s))\n{mask_secrets(diff.rstrip())}")
     if not args.commit:
         print("\nDRY RUN: candidates discarded, nothing committed. Re-run with --commit to apply.")
     return report_failures(failed)
@@ -114,6 +131,14 @@ def report(findings: list[Finding], checked: int, fmt: str, fail_on: str) -> int
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        return _main(argv)
+    except UsageError as err:
+        print(err, file=sys.stderr)
+        raise
+
+
+def _main(argv: list[str] | None) -> int:
     ap = argparse.ArgumentParser(prog="netops", description="Config audits and multi-device automation")
     ap.add_argument("--version", action="version", version=f"netops {__version__}")
     sub = ap.add_subparsers(dest="command", required=True)
@@ -163,7 +188,21 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.configs and not args.inventory:
         ap.error(f"{args.command}: give config files/directories, --inventory, or both")
+    if not args.inventory and (args.hosts is not None or args.group is not None):
+        ap.error(f"{args.command}: --hosts and --group select inventory devices, so they need --inventory")
     configs = collect(args.configs) if args.configs else []
+    # Load the policy / rules before touching any device, so a bad file fails fast.
+    if args.command == "qos-audit":
+        try:
+            policy = qos.QosPolicy.from_dict(read_yaml(args.policy, "policy")) if args.policy else qos.DEFAULT_POLICY
+        except (ValueError, TypeError, KeyError, AttributeError) as err:
+            raise UsageError(f"netops: invalid policy file {args.policy}: {err}") from None
+    else:
+        try:
+            rules = compliance.load_rules(read_yaml(args.rules, "rules file"))
+        except (ValueError, TypeError, KeyError) as err:
+            raise UsageError(f"netops: invalid rules file {args.rules}: {err}") from None
+
     failed: dict[str, str] = {}
     if args.inventory:
         from . import device
@@ -172,13 +211,8 @@ def main(argv: list[str] | None = None) -> int:
         configs += [parse(text, path=host) for host, text in texts.items()]
 
     if args.command == "qos-audit":
-        policy = qos.QosPolicy.from_dict(yaml.safe_load(args.policy.read_text())) if args.policy else qos.DEFAULT_POLICY
         findings = [f for cfg in configs for f in qos.audit(cfg, policy)]
     else:
-        try:
-            rules = compliance.load_rules(yaml.safe_load(args.rules.read_text()))
-        except (ValueError, KeyError) as err:
-            raise SystemExit(f"netops: invalid rules file: {err}") from err
         findings = [f for cfg in configs for f in compliance.check(cfg, rules)]
 
     return max(report(findings, len(configs), args.format, args.fail_on), report_failures(failed))

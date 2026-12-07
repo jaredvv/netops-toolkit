@@ -44,6 +44,15 @@ class QosPolicy:
 
     @staticmethod
     def from_dict(d: dict) -> QosPolicy:
+        if not isinstance(d, dict):
+            raise ValueError("expected a mapping with `classes:` (and optional protected_dscp, uplink_description)")
+        classes = d.get("classes", {})
+        if not isinstance(classes, dict) or not all(isinstance(v, dict) for v in classes.values()):
+            raise ValueError("`classes` must map each role name to a mapping (names, dscp, priority, ...)")
+        try:
+            re.compile(d.get("uplink_description", QosPolicy.uplink_description))
+        except re.error as err:
+            raise ValueError(f"bad uplink_description regex: {err}") from None
         return QosPolicy(
             classes={
                 k: ClassPolicy(
@@ -52,7 +61,7 @@ class QosPolicy:
                     priority=v.get("priority", False),
                     max_priority_percent=v.get("max_priority_percent"),
                 )
-                for k, v in d.get("classes", {}).items()
+                for k, v in classes.items()
             },
             protected_dscp=[dscp_name(str(x)) for x in d.get("protected_dscp", ["ef"])],
             uplink_description=d.get("uplink_description", QosPolicy.uplink_description),
@@ -143,6 +152,17 @@ def audit(config: Config, policy: QosPolicy = DEFAULT_POLICY) -> list[Finding]:
             used_classes.add(cname)
             if cname != "class-default" and cname not in class_maps:
                 add("QOS001", Severity.ERROR, f"policy-map {pname} references undefined class-map {cname}", cls)
+
+            # Hierarchical QoS: a parent class can apply a child policy-map.
+            for sp in cls.find(r"service-policy\s"):
+                child = sp.text.split()[-1]
+                if child not in policy_maps:
+                    add(
+                        "QOS007",
+                        Severity.ERROR,
+                        f"policy-map {pname} class {cname} applies undefined policy-map {child}",
+                        sp,
+                    )
 
             role = policy.role_of(cname)
             prio = cls.child(r"priority(\s|$)")

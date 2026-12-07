@@ -25,7 +25,7 @@ jobs:
         run: |
           netops qos-audit examples/configs/branch-rtr1.cfg
           netops compliance --rules examples/compliance.yml examples/configs/branch-rtr1.cfg
-          ! netops qos-audit examples/configs/branch-rtr2.cfg
+          rc=0; netops qos-audit examples/configs/branch-rtr2.cfg || rc=$?; test "$rc" -eq 1
       - name: Device commands against the NAPALM mock-driver lab
         run: |
           netops facts -i examples/lab
@@ -33,4 +33,4 @@ jobs:
           netops push -i examples/lab examples/changes/mgmt-baseline.cfg
           netops backup -i examples/lab --out "$RUNNER_TEMP/backups"
           netops backup -i examples/lab --out "$RUNNER_TEMP/backups" --check
-          ! netops bgp -i examples/lab
+          rc=0; netops bgp -i examples/lab || rc=$?; test "$rc" -eq 1

@@ -98,3 +98,22 @@ policy-map P
 
 def test_default_policy_caps_priority_at_33_percent():
     assert DEFAULT_POLICY.priority_cap == 33
+
+
+def test_undefined_child_policy_in_a_parent_policy_is_flagged():
+    cfg = parse(
+        "policy-map CHILD\n class class-default\n  fair-queue\n"
+        "policy-map PARENT\n class class-default\n  shape average 50000000\n  service-policy CHLID\n"
+        "interface Gi1\n service-policy output PARENT\n"
+    )
+    (finding,) = audit(cfg)
+    assert finding.check == "QOS007" and finding.line == 7
+    assert finding.message == "policy-map PARENT class class-default applies undefined policy-map CHLID"
+    fixed = "policy-map CHILD\n class class-default\n  fair-queue\npolicy-map PARENT\n class class-default\n"
+    assert audit(parse(fixed + "  service-policy CHILD\n")) == []
+
+
+@pytest.mark.parametrize("bad", [None, [], {"classes": ["VOICE"]}, {"uplink_description": "("}])
+def test_malformed_policy_is_rejected(bad):
+    with pytest.raises(ValueError):
+        QosPolicy.from_dict(bad)

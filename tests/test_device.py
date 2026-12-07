@@ -86,9 +86,11 @@ def test_live_audit_by_group_and_host(capsys):
     assert "OK: 1 device(s) checked" in capsys.readouterr().out
 
 
-def test_audit_needs_files_or_inventory():
-    with pytest.raises(SystemExit):
+def test_audit_needs_files_or_inventory(capsys):
+    with pytest.raises(SystemExit) as exc:
         main(["qos-audit"])
+    assert exc.value.code == 2
+    assert "qos-audit: give config files/directories, --inventory, or both" in capsys.readouterr().err
 
 
 def statuses(capsys) -> list[str]:
@@ -170,3 +172,103 @@ def test_unknown_host_is_a_clean_error():
 def test_missing_inventory_is_a_clean_error(tmp_path):
     with pytest.raises(SystemExit, match="no inventory"):
         main(["facts", "-i", str(tmp_path)])
+
+
+def lab_copy(
+    tmp_path: Path, host_extra: str = "", groups: str = "branch: {platform: mock}\n", defaults: str = ""
+) -> str:
+    """A one-host inventory replaying branch-rtr1's recordings, with optional extra YAML."""
+    mock = (EXAMPLES / "lab" / "mock" / "branch-rtr1").as_posix()
+    (tmp_path / "hosts.yaml").write_text(
+        f"r1:\n  hostname: 192.0.2.101\n  groups: [branch]\n{host_extra}"
+        f"  connection_options:\n    napalm:\n      extras:\n        optional_args: {{path: '{mock}'}}\n"
+    )
+    (tmp_path / "groups.yaml").write_text(groups)
+    (tmp_path / "defaults.yaml").write_text(defaults or "data: {}\n")
+    return str(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "where,kwargs",
+    [
+        ("hosts.yaml", {"host_extra": "  password: hunter2\n"}),
+        ("groups.yaml", {"groups": "branch:\n  platform: mock\n  password: hunter2\n"}),
+        ("defaults.yaml", {"defaults": "connection_options:\n  napalm:\n    password: hunter2\n"}),
+    ],
+)
+def test_inventory_passwords_are_refused(tmp_path, capsys, monkeypatch, where, kwargs):
+    monkeypatch.setenv(device.PASSWORD_ENV, "not-a-real-secret")  # even with the env set
+    inv = lab_copy(tmp_path, **kwargs)
+    with pytest.raises(SystemExit) as exc:
+        main(["facts", "-i", inv])
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert where in err and "sets a password" in err and "NETOPS_PASSWORD" in err
+    assert "hunter2" not in err
+
+
+def test_environment_overrides_inventory_usernames(tmp_path, monkeypatch):
+    inv = lab_copy(
+        tmp_path,
+        host_extra="  username: local-admin\n",
+        groups="branch:\n  platform: mock\n  connection_options:\n    napalm:\n      username: group-user\n",
+    )
+    host = device.connect(Path(inv)).inventory.hosts["r1"]
+    assert host.get_connection_parameters("napalm").username == "group-user"  # no env: inventory is the fallback
+
+    monkeypatch.setenv(device.USERNAME_ENV, "automation")
+    monkeypatch.setenv(device.PASSWORD_ENV, "not-a-real-secret")
+    host = device.connect(Path(inv)).inventory.hosts["r1"]
+    params = host.get_connection_parameters("napalm")
+    assert (host.username, host.password) == ("automation", "not-a-real-secret")
+    assert (params.username, params.password) == ("automation", "not-a-real-secret")
+
+
+@pytest.mark.parametrize(
+    "flags,error",
+    [
+        (["--hosts", ""], "--hosts is empty"),
+        (["--hosts", ","], "--hosts is empty"),
+        (["--hosts", " , "], "--hosts is empty"),
+        (["--group", ""], "--group is empty"),
+    ],
+)
+def test_empty_host_selection_never_means_all_hosts(calls, capsys, flags, error):
+    with pytest.raises(SystemExit) as exc:
+        main(["push", "-i", LAB, CHANGE, "--commit", *flags])
+    assert exc.value.code == 2
+    assert capsys.readouterr().err.strip() == f"netops: {error}"
+    assert calls == []  # no device was touched
+
+
+def test_push_discards_the_candidate_when_a_step_fails(calls, capsys, monkeypatch):
+    def broken(self):
+        calls.append((Path(self.path).name, "compare_config"))
+        raise RuntimeError("compare failed")
+
+    monkeypatch.setattr(MockDriver, "compare_config", broken)
+    assert main(["push", "-i", LAB, CHANGE, "--commit"]) == 1
+    assert "FAILED   branch-rtr1: RuntimeError: compare failed" in capsys.readouterr().err
+    for host in ("branch-rtr1", "branch-rtr2"):
+        assert [m for h, m in calls if h == host] == ["load_merge_candidate", "compare_config", "discard_config"]
+
+
+def test_backup_rejects_host_names_that_are_not_plain_file_names(tmp_path):
+    for name in ("../evil", "sub/dir", "..", ".hidden", "a\\b", "c:x", "", "tab\tname"):
+        with pytest.raises(SystemExit, match="not usable as a backup file name") as exc:
+            device.backup({name: "hostname x\n"}, tmp_path / "out")
+        assert exc.value.code == 2
+    assert not (tmp_path / "out").exists() and not (tmp_path / "evil.cfg").exists()
+
+
+def test_backup_diff_on_stdout_masks_secrets_but_the_file_keeps_them(tmp_path, capsys):
+    out = tmp_path / "backups"
+    assert main(["backup", "-i", LAB, "--out", str(out), "--hosts", "branch-rtr2"]) == 0
+    saved = out / "branch-rtr2.cfg"
+    saved.write_text(saved.read_text().replace("enable password cisco123", "enable password old-one"))
+    capsys.readouterr()
+    assert main(["backup", "-i", LAB, "--out", str(out), "--hosts", "branch-rtr2"]) == 0
+    text = capsys.readouterr().out
+    assert "-enable password <removed>\n+enable password <removed>" in text
+    assert "cisco123" not in text and "old-one" not in text
+    assert "enable password cisco123" in saved.read_text()  # without --sanitize the backup is the real config

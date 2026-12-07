@@ -73,6 +73,29 @@ def parse(text: str, path: str = "<string>") -> Config:
     return Config(path=path, root=root)
 
 
+# Values that are secrets in IOS config lines: the token after the keyword (and after an
+# optional `level N` and encryption-type digit) is replaced, so `username a password 0 x`
+# becomes `username a password 0 <removed>`. Errs on the side of masking.
+MASK = "<removed>"
+_SECRET_PATTERNS = [
+    re.compile(r"\b(?:password|secret|community|key-string|authentication-key)(?: level \d+)?(?: [0-9])? (?P<v>\S+)"),
+    re.compile(r"\bmessage-digest-key \d+ md5(?: [0-9])? (?P<v>\S+)"),
+    # `key 7 <hash>`, `tacacs-server key <key>`, `crypto isakmp key <key> address ...`,
+    # but not `key chain NAME`, `crypto key generate`, or a key-chain entry `key 1`.
+    re.compile(r"(?<![-\w])key(?: [0-9])? (?!chain\b|generate\b|config-key\b|md5\b|\d+$)(?P<v>\S+)"),
+]
+
+
+def mask_secrets(text: str) -> str:
+    """Replace passwords, secrets and keys in config text (one line or many) with <removed>."""
+    out = []
+    for line in text.split("\n"):
+        for rx in _SECRET_PATTERNS:
+            line = rx.sub(lambda m: m.group(0)[: m.start("v") - m.start()] + MASK, line)
+        out.append(line)
+    return "\n".join(out)
+
+
 def load(path: str | Path) -> Config:
     p = Path(path)
     return parse(p.read_text(encoding="utf-8", errors="replace"), str(p))

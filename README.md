@@ -32,7 +32,7 @@ Bad call quality is rarely caused by a missing QoS policy. It comes from small i
 | QOS004 | real-time/video/signaling class-map matching the wrong DSCP |
 | QOS005 | non-real-time traffic **matching or marked** EF |
 | QOS006 | uplink (by description) with no output service-policy |
-| QOS007 | interface applies a policy-map that doesn't exist |
+| QOS007 | interface, or a class in a parent policy-map, applies a policy-map that doesn't exist |
 | QOS008 | unused class-map (info) |
 | QOS009 | non-real-time class in the priority queue |
 
@@ -55,6 +55,12 @@ Rules are YAML: `require` and `forbid` regexes, optionally scoped to sections an
   when: ['^switchport mode access$']        # only access ports
   require: ['^spanning-tree bpduguard enable$']
 
+- id: CON001
+  description: Console times out idle sessions
+  section: '^line con'
+  require: ['^exec-timeout ']
+  # if_present: true                        # uncomment to pass devices with no console line
+
 - id: MGMT001
   description: At least two NTP servers
   require: ['^ntp server ']
@@ -62,13 +68,15 @@ Rules are YAML: `require` and `forbid` regexes, optionally scoped to sections an
   severity: warning
 ```
 
-Bad regexes, rules with nothing to check and duplicate IDs are rejected when the file loads, not partway through a run. See [`examples/compliance.yml`](examples/compliance.yml) for a hardening baseline.
+A section-scoped `require` rule fails with `section /^line con/ not found` when the device has no such section at all, since there is nothing that satisfies it. Set `if_present: true` to check the section only where it exists; rules with a `when` filter (like INT001) already work that way, and `forbid`-only rules pass when the section is absent. Config lines quoted in findings have passwords, secrets and keys replaced with `<removed>`, in text and JSON output.
+
+Bad regexes, unknown severities, empty files, rules with nothing to check and duplicate IDs are rejected when the file loads (exit `2`), not partway through a run. See [`examples/compliance.yml`](examples/compliance.yml) for a hardening baseline.
 
 ## Live devices (Nornir + NAPALM)
 
 `pip install 'netops-toolkit[device]'` adds [Nornir](https://github.com/nornir-automation/nornir) for inventory and parallel execution and [NAPALM](https://github.com/napalm-automation/napalm) for vendor-neutral getters and candidate configs. The offline audits don't need either.
 
-Every command below takes a Nornir inventory directory (`hosts.yaml`, plus optional `groups.yaml` and `defaults.yaml`) and narrows it with `--hosts r1,r2` or `--group branch`. [`examples/lab`](examples/lab) is a two-router lab on **NAPALM's mock driver**: each host replays recorded getter output from `examples/lab/mock/<host>/`, so the output below is real output of this code, and CI runs the same commands, but no device was involved. For real routers, set `platform: ios` (or `eos`, `junos`, `nxos_ssh`, `iosxr`) and real management addresses in the inventory and drop the mock `extras`. Credentials come only from `NETOPS_USERNAME` / `NETOPS_PASSWORD` in the environment, never from the inventory files.
+Every command below takes a Nornir inventory directory (`hosts.yaml`, plus optional `groups.yaml` and `defaults.yaml`) and narrows it with `--hosts r1,r2` or `--group branch`. [`examples/lab`](examples/lab) is a two-router lab on **NAPALM's mock driver**: each host replays recorded getter output from `examples/lab/mock/<host>/`, so the output below is real output of this code, and CI runs the same commands, but no device was involved. For real routers, set `platform: ios` (or `eos`, `junos`, `nxos_ssh`, `iosxr`) and real management addresses in the inventory and drop the mock `extras`. Credentials come from `NETOPS_USERNAME` / `NETOPS_PASSWORD` in the environment: when set, they override any username on every host, group and connection option, and netops refuses to run (exit `2`) if `hosts.yaml`, `groups.yaml` or `defaults.yaml` contains a `password`. A username in the inventory is only a fallback when `NETOPS_USERNAME` is unset. An explicitly empty selection (`--hosts ""`, `--hosts ,`, `--group ""`) is an error, never "all hosts".
 
 ```console
 $ netops facts -i examples/lab
@@ -96,8 +104,8 @@ $ netops compliance --rules examples/compliance.yml -i examples/lab --hosts bran
 ERROR    branch-rtr2       [SEC001] SSH version 2 only: missing /^ip ssh version 2$/
 ERROR    branch-rtr2       [SEC004] Local account uses a strong secret: missing /^username \S+ .*secret 9 /
 ERROR    branch-rtr2       [MGMT003] SNMPv3 with privacy: missing /^snmp-server group \S+ v3 priv/
-ERROR    branch-rtr2:7     [SEC003] No reversible or plaintext passwords: found 'enable password cisco123'
-ERROR    branch-rtr2:8     [SEC003] No reversible or plaintext passwords: found 'username netadmin privilege 15 password 0 hunter2'
+ERROR    branch-rtr2:7     [SEC003] No reversible or plaintext passwords: found 'enable password <removed>'
+ERROR    branch-rtr2:8     [SEC003] No reversible or plaintext passwords: found 'username netadmin privilege 15 password 0 <removed>'
 ERROR    branch-rtr2:62    [SEC002] VTY lines accept SSH only: line vty 0 4: missing /^transport input ssh$/
 ERROR    branch-rtr2:64    [SEC002] VTY lines accept SSH only: line vty 0 4: found 'transport input telnet ssh'
 WARNING  branch-rtr2       [MGMT001] At least two NTP servers: missing /^ntp server / (found 1, need 2)
@@ -110,7 +118,7 @@ A device that can't be reached is reported as `FAILED` and fails the run: an aud
 
 ### Push changes, dry run first
 
-`push` merges a config snippet into every selected device's candidate config (NAPALM `load_merge_candidate`), prints the diff from `compare_config`, and **discards it**. Nothing is committed unless you add `--commit`, and even then only on devices where the diff is non-empty. Here [`mgmt-baseline.cfg`](examples/changes/mgmt-baseline.cfg) fixes the MGMT001/MGMT002 warnings above; branch-rtr1 already has both lines:
+`push` merges a config snippet into every selected device's candidate config (NAPALM `load_merge_candidate`), prints the diff from `compare_config`, and **discards it**. Nothing is committed unless you add `--commit`, and even then only on devices where the diff is non-empty. If any step fails on a device (load, compare or commit), its candidate is discarded and the device is reported `FAILED`. Secrets in printed diffs are masked. Here [`mgmt-baseline.cfg`](examples/changes/mgmt-baseline.cfg) fixes the MGMT001/MGMT002 warnings above; branch-rtr1 already has both lines:
 
 ```console
 $ netops push -i examples/lab examples/changes/mgmt-baseline.cfg
@@ -126,7 +134,7 @@ In the lab the diffs are recorded fixtures (the mock driver returns whatever `co
 
 ### Back up and detect drift
 
-`backup` saves each running config to `--out` (default `backups/`) and shows a unified diff against the previous backup. `--check` compares without writing and exits `1` if any device changed since its last backup, which makes a scheduled drift check. `--sanitize` asks NAPALM to strip secrets from the saved configs; without it, backups contain password hashes, so keep them out of public repos (`backups/` is in `.gitignore`).
+`backup` saves each running config to `--out` (default `backups/`) and shows a unified diff against the previous backup. `--check` compares without writing and exits `1` if any device changed since its last backup, or has no backup yet (status `new`), which makes a scheduled drift check. `--sanitize` asks NAPALM to strip secrets from the saved configs; without it, backups contain whatever the running config holds, including password hashes and plaintext or type-7 (reversible) passwords, so keep them out of public repos (`backups/` is in `.gitignore`). Diffs printed to the terminal always have secrets replaced with `<removed>`, with or without `--sanitize`; only the files on disk keep them.
 
 ```console
 $ netops backup -i examples/lab --out backups --check
@@ -164,13 +172,23 @@ netops push -i inventory/ change.cfg            # review the diff
 netops push -i inventory/ change.cfg --commit   # then apply it
 ```
 
-Exit code `1` if any finding is at or above `--fail-on` (default `error`). To gate config changes in a repo of device configs:
+Exit codes: `0` clean; `1` if any finding is at or above `--fail-on` (default `error`), a device drifted or has no backup (`backup --check`), an enabled BGP neighbor is down, or a device could not be reached; `2` for usage and input errors (bad arguments, unreadable or invalid rules/policy files, inventory problems). To gate config changes in a repo of device configs:
 
 ```yaml
 # .github/workflows/audit.yml
-- run: pip install git+https://github.com/jaredvv/netops-toolkit
-- run: netops qos-audit configs/
-- run: netops compliance --rules baseline.yml configs/
+name: audit
+on: [push, pull_request]
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install git+https://github.com/jaredvv/netops-toolkit
+      - run: netops qos-audit configs/
+      - run: netops compliance --rules baseline.yml configs/
 ```
 
 ## Development
